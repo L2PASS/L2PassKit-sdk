@@ -40,6 +40,9 @@ const { data: estimate } = await kit.swap.estimate({
   recipient: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18",
 });
 
+// Optional `deadline` (RFC3339): 1h–24h from now; omit to use server default (1h from request time).
+const depositDeadline = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+
 const { data: quote } = await kit.swap.quote({
   origin_asset: originAsset.id,
   dest_asset: destAsset.id,
@@ -48,10 +51,12 @@ const { data: quote } = await kit.swap.quote({
   slippage_bps: 25,
   recipient: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18",
   refund_to: "0x9642438c800E4616B977cF52AA1310725754c807",
+  deadline: depositDeadline,
 });
 
 const { data: status } = await kit.swap.getStatus(quote!.quote_id);
 if (status?.status === SwapStatus.INCOMPLETE_DEPOSIT) {
+  // Not always final: more deposits may arrive before `deadline`; keep polling or use webhooks.
   console.log(status.deposited_amount, status.min_amount_in);
 }
 

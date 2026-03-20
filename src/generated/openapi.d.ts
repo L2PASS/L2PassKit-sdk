@@ -81,6 +81,11 @@ export interface paths {
          * Check swap status
          * @description Returns the current status of a swap along with its full transition history.
          *     Use this to track swap progress or as a fallback if webhooks are not configured.
+         *
+         *     **INCOMPLETE_DEPOSIT** means the upstream provider has not yet seen a sufficient deposit.
+         *     The status can advance (for example to **COMPLETED**) if further funds arrive before the
+         *     quote **deadline**. Poll this endpoint or rely on webhooks until the swap reaches a
+         *     terminal state (**COMPLETED**, **FAILED**, or **REFUNDED**).
          */
         get: operations["getSwapStatus"];
         put?: never;
@@ -296,6 +301,14 @@ export interface components {
              * @example 0xAbC1230001112223334445556667778889990000
              */
             refund_to?: string | null;
+            /**
+             * Format: date-time
+             * @description Absolute deposit deadline (RFC3339) forwarded to the quote provider.
+             *     If omitted, the server uses one hour from the time of the request.
+             *     When set, the instant must be between 1 hour and 24 hours from the current server time (inclusive).
+             * @example 2025-06-16T15:30:00Z
+             */
+            deadline?: string;
         };
         FeeBreakdown: {
             /**
@@ -412,7 +425,8 @@ export interface components {
              */
             quote_id: string;
             /**
-             * @description Current swap status
+             * @description Current swap status. **INCOMPLETE_DEPOSIT** is not necessarily final: additional
+             *     deposits may still complete the swap before the quote deadline.
              * @example COMPLETED
              * @enum {string}
              */

@@ -58,6 +58,8 @@ async function main() {
   console.log(`Fees: ${estimate!.fees.total_fee} (${estimate!.fees.platform_fee_bps + estimate!.fees.partner_fee_bps} bps)`);
 
   // 3. Create a live quote (gets deposit address)
+  // Optional deadline: RFC3339 between 1h and 24h from server time; omit for API default (1h).
+  const customDeadline = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
   const { data: quote, error: quoteErr } = await kit.swap.quote({
     origin_asset: originAsset.id,
     dest_asset: destAsset.id,
@@ -66,6 +68,7 @@ async function main() {
     slippage_bps: 25,
     recipient: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18",
     refund_to: "0x9642438c800E4616B977cF52AA1310725754c807",
+    deadline: customDeadline,
   });
   if (quoteErr) {
     console.error("Quote failed:", quoteErr);
@@ -84,6 +87,7 @@ async function main() {
   }
   console.log(`Status: ${status!.status}`);
   console.log(`Transitions: ${status!.transitions.length}`);
+  // INCOMPLETE_DEPOSIT may still resolve if more funds arrive before the quote deadline.
   if (status!.status === SwapStatus.INCOMPLETE_DEPOSIT) {
     console.log(`Deposited: ${status!.deposited_amount}`);
     console.log(`Minimum needed: ${status!.min_amount_in}`);

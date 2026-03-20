@@ -5,6 +5,10 @@ info:
   description: |
     Partner API for cross-chain stablecoin swaps powered by L2Pass.
 
+    ## TypeScript SDK
+
+    Install [`@l2pass/swapkit-sdk`](https://www.npmjs.com/package/@l2pass/swapkit-sdk) from npm. Full guide: open **TypeScript SDK** in the sidebar, or see the [package README](https://www.npmjs.com/package/@l2pass/swapkit-sdk).
+
     ## Authentication
 
     All endpoints require an API key passed via the `X-API-Key` header.
@@ -41,14 +45,18 @@ info:
     |------|-------------|-------------|
     | `INVALID_ASSET` | 400 | Asset identifier not recognized; the message lists invalid field/value pairs |
     | `INVALID_AMOUNT` | 400 | Amount is not a valid positive number |
+    | `INVALID_SLIPPAGE` | 400 | Slippage (basis points) is out of the allowed range |
+    | `INVALID_DEADLINE` | 400 | Quote `deadline` is missing, not RFC3339, or outside the allowed window (1h–24h from request time) |
     | `INVALID_RECIPIENT` | 400 | Recipient address is invalid |
     | `MISSING_REFUND_ADDRESS` | 400 | Refund address is required but not provided |
     | `INVALID_QUOTE_ID` | 400 | Quote ID is not a valid UUID |
     | `QUOTE_NOT_FOUND` | 404 | No quote found with the given ID |
+    | `UPSTREAM_VALIDATION` | 400 | Upstream provider rejected the request (validation or business rules) |
     | `UPSTREAM_ERROR` | 502 | Upstream swap provider returned an error |
     | `RATE_LIMITED` | 429 | Rate limit exceeded |
     | `UNAUTHORIZED` | 401 | Missing or invalid API key |
-    | `INTERNAL` | 500 | Unexpected server error |
+    | `INVALID_REQUEST` | 400 | Malformed JSON, invalid query parameters, or other request validation failures |
+    | `INTERNAL` | 500 | Unexpected server error; the message may include partner configuration hints when applicable |
 
     ## Webhooks
 
@@ -63,7 +71,7 @@ info:
 
 servers:
   - url: https://api.l2pass.com
-    description: Production
+    description: Production (api.l2pass.com)
 
 security:
   - ApiKeyAuth: []
@@ -323,6 +331,11 @@ paths:
       description: |
         Returns the current status of a swap along with its full transition history.
         Use this to track swap progress or as a fallback if webhooks are not configured.
+
+        **INCOMPLETE_DEPOSIT** means the upstream provider has not yet seen a sufficient deposit.
+        The status can advance (for example to **COMPLETED**) if further funds arrive before the
+        quote **deadline**. Poll this endpoint or rely on webhooks until the swap reaches a
+        terminal state (**COMPLETED**, **FAILED**, or **REFUNDED**).
       tags:
         - Swap
       parameters:
@@ -736,6 +749,14 @@ components:
             - "null"
           description: Address for refunds if the swap fails. Uses partner's default refund address if omitted.
           example: "0xAbC1230001112223334445556667778889990000"
+        deadline:
+          type: string
+          format: date-time
+          description: |
+            Absolute deposit deadline (RFC3339) forwarded to the quote provider.
+            If omitted, the server uses one hour from the time of the request.
+            When set, the instant must be between 1 hour and 24 hours from the current server time (inclusive).
+          example: "2025-06-16T15:30:00Z"
 
     FeeBreakdown:
       type: object
@@ -877,7 +898,9 @@ components:
           example: "550e8400-e29b-41d4-a716-446655440000"
         status:
           type: string
-          description: Current swap status
+          description: |
+            Current swap status. **INCOMPLETE_DEPOSIT** is not necessarily final: additional
+            deposits may still complete the swap before the quote deadline.
           enum:
             - CREATED
             - PENDING
