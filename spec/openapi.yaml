@@ -1,0 +1,1304 @@
+openapi: "3.1.0"
+info:
+  title: L2Pass SwapKit API
+  version: "1.0.0"
+  description: |
+    Partner API for cross-chain stablecoin swaps powered by L2Pass.
+
+    ## Authentication
+
+    All endpoints require an API key passed via the `X-API-Key` header.
+    Your API key is provided during partner onboarding. Keep it secret --
+    if compromised, rotate it immediately using the `/v1/partner/rotate-key` endpoint.
+
+    ```
+    X-API-Key: your_api_key_here
+    ```
+
+    ## Rate Limiting
+
+    Swap endpoints (`/v1/swap/estimate`, `/v1/swap/quote`) and the status endpoint
+    (`/v1/swap/status/{quoteId}`) have separate per-partner rate limits configured
+    during onboarding. When exceeded, the API returns HTTP 429 with a `Retry-After`
+    header indicating seconds until the next request is allowed.
+
+    ## Error Format
+
+    All errors follow a consistent JSON structure:
+
+    ```json
+    {
+      "error": {
+        "code": "INVALID_ASSET",
+        "message": "invalid asset ids: origin_asset=ethereum-usdc, dest_asset=arbitrum-usdt"
+      }
+    }
+    ```
+
+    ### Error Codes
+
+    | Code | HTTP Status | Description |
+    |------|-------------|-------------|
+    | `INVALID_ASSET` | 400 | Asset identifier not recognized; the message lists invalid field/value pairs |
+    | `INVALID_AMOUNT` | 400 | Amount is not a valid positive number |
+    | `INVALID_RECIPIENT` | 400 | Recipient address is invalid |
+    | `MISSING_REFUND_ADDRESS` | 400 | Refund address is required but not provided |
+    | `INVALID_QUOTE_ID` | 400 | Quote ID is not a valid UUID |
+    | `QUOTE_NOT_FOUND` | 404 | No quote found with the given ID |
+    | `UPSTREAM_ERROR` | 502 | Upstream swap provider returned an error |
+    | `RATE_LIMITED` | 429 | Rate limit exceeded |
+    | `UNAUTHORIZED` | 401 | Missing or invalid API key |
+    | `INTERNAL` | 500 | Unexpected server error |
+
+    ## Webhooks
+
+    Partners can configure a webhook URL to receive real-time swap status updates.
+    See the [Webhooks](#tag/Webhooks) section for payload format and signature verification.
+  contact:
+    name: L2Pass Engineering
+    url: https://l2pass.com
+  license:
+    name: Proprietary
+    url: https://l2pass.com/terms
+
+servers:
+  - url: https://api.l2pass.com
+    description: Production
+
+security:
+  - ApiKeyAuth: []
+
+tags:
+  - name: Assets
+    description: Browse supported stablecoin assets
+  - name: Swap
+    description: Create quotes and check swap status
+  - name: Partner
+    description: Manage your integration
+  - name: Webhooks
+    description: |
+      Webhook events are sent to your configured URL when swap status changes.
+
+      ## Signature Verification
+
+      Every webhook request includes an `X-Webhook-Signature` header in the format:
+
+      ```
+      t={unix_timestamp},v1={hex_hmac_sha256}
+      ```
+
+      To verify:
+      1. Extract the timestamp `t` and signature `v1` from the header
+      2. Construct the signed message: `{timestamp}.{raw_request_body}`
+      3. Compute HMAC-SHA256 of the message using your webhook secret
+      4. Compare the hex-encoded result with `v1` using constant-time comparison
+      5. Optionally check that the timestamp is within an acceptable window (e.g., 5 minutes) to prevent replay attacks
+
+      ### Example (Node.js)
+
+      ```javascript
+      const crypto = require('crypto');
+
+      function verifySignature(body, signature, secret) {
+        const parts = signature.split(',');
+        const timestamp = parts.find(p => p.startsWith('t=')).slice(2);
+        const sig = parts.find(p => p.startsWith('v1=')).slice(3);
+
+        const message = `${timestamp}.${body}`;
+        const expected = crypto.createHmac('sha256', secret)
+          .update(message)
+          .digest('hex');
+
+        return crypto.timingSafeEqual(
+          Buffer.from(sig, 'hex'),
+          Buffer.from(expected, 'hex')
+        );
+      }
+      ```
+
+x-tagGroups:
+  - name: Core
+    tags:
+      - Assets
+      - Swap
+  - name: Account
+    tags:
+      - Partner
+  - name: Events
+    tags:
+      - Webhooks
+
+paths:
+  /v1/assets:
+    get:
+      operationId: listAssets
+      summary: List supported assets
+      description: Returns all active stablecoin assets available for swaps across supported chains. Use each asset's exact `id` value in swap requests.
+      tags:
+        - Assets
+      responses:
+        "200":
+          description: List of supported stablecoin assets
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Asset"
+              example:
+                - id: "ethereum:USDC"
+                  chain: "ethereum"
+                  symbol: "USDC"
+                  name: "USD Coin"
+                  decimals: 6
+                  is_active: true
+                  created_at: "2025-01-15T10:00:00Z"
+                  updated_at: "2025-01-15T10:00:00Z"
+                - id: "arbitrum:USDC"
+                  chain: "arbitrum"
+                  symbol: "USDC"
+                  name: "USD Coin"
+                  decimals: 6
+                  is_active: true
+                  created_at: "2025-01-15T10:00:00Z"
+                  updated_at: "2025-01-15T10:00:00Z"
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/swap/estimate:
+    post:
+      operationId: estimateSwap
+      summary: Get a swap estimate
+      description: |
+        Returns a dry quote (preview) with estimated output amount, fees, and exchange rate.
+        No deposit address is created -- use this to display quotes to users before committing.
+        Estimates are not guaranteed and may change by the time a quote is created.
+      tags:
+        - Swap
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SwapRequest"
+            example:
+              origin_asset: "ethereum:USDC"
+              dest_asset: "arbitrum:USDC"
+              amount: "100000000"
+              decimals: 6
+              recipient: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18"
+      responses:
+        "200":
+          description: Estimate with fees and expected output
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SwapEstimateResponse"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                invalid_asset:
+                  summary: Invalid asset
+                  value:
+                    error:
+                      code: "INVALID_ASSET"
+                      message: "invalid asset ids: origin_asset=ethereum-usdc, dest_asset=arbitrum-usdt"
+                invalid_amount:
+                  summary: Invalid amount
+                  value:
+                    error:
+                      code: "INVALID_AMOUNT"
+                      message: "amount must be a positive integer string"
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds until the next request is allowed
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error:
+                  code: "RATE_LIMITED"
+                  message: "rate limit exceeded"
+
+  /v1/swap/quote:
+    post:
+      operationId: createQuote
+      summary: Create a swap quote with deposit address
+      description: |
+        Creates a binding swap quote and returns a deposit address. The user must
+        send exactly the specified amount to the deposit address before the deadline.
+
+        Once created, the swap lifecycle is tracked automatically. Configure webhooks
+        to receive real-time status updates, or poll the status endpoint.
+      tags:
+        - Swap
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SwapRequest"
+            example:
+              origin_asset: "ethereum:USDC"
+              dest_asset: "arbitrum:USDC"
+              amount: "100000000"
+              decimals: 6
+              recipient: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18"
+              refund_to: "0xAbC1230001112223334445556667778889990000"
+      responses:
+        "201":
+          description: Quote created with deposit address
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SwapQuoteResponse"
+              example:
+                quote_id: "550e8400-e29b-41d4-a716-446655440000"
+                origin_asset: "ethereum:USDC"
+                dest_asset: "arbitrum:USDC"
+                amount_in: "100000000"
+                amount_out: "99994500"
+                min_amount_out: "99894505"
+                exchange_rate: "0.999945"
+                fees:
+                  platform_fee_bps: 0
+                  platform_fee: "0"
+                  partner_fee_bps: 0
+                  partner_fee: "0"
+                  total_fee: "0"
+                  net_output: "99994500"
+                time_estimate_seconds: 44
+                created_at: "2025-06-15T14:30:00Z"
+                deposit_address: "0x163ca95208d9f142ec6eC01E49661d9D468c700c"
+                deadline: "2025-06-16T14:30:00Z"
+                min_amount_in: "95000000"
+                time_when_inactive: "2025-06-16T13:30:00Z"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds until the next request is allowed
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/swap/status/{quoteId}:
+    get:
+      operationId: getSwapStatus
+      summary: Check swap status
+      description: |
+        Returns the current status of a swap along with its full transition history.
+        Use this to track swap progress or as a fallback if webhooks are not configured.
+      tags:
+        - Swap
+      parameters:
+        - name: quoteId
+          in: path
+          required: true
+          description: The quote ID returned from the create quote endpoint
+          schema:
+            type: string
+            format: uuid
+          example: "550e8400-e29b-41d4-a716-446655440000"
+      responses:
+        "200":
+          description: Current swap status with transition history
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SwapStatusResponse"
+              example:
+                quote_id: "550e8400-e29b-41d4-a716-446655440000"
+                status: "INCOMPLETE_DEPOSIT"
+                origin_asset: "ethereum:USDC"
+                dest_asset: "arbitrum:USDC"
+                amount_in: "100000000"
+                min_amount_in: "95000000"
+                deposited_amount: "50000000"
+                amount_out: "99994500"
+                min_amount_out: "99894505"
+                deposit_address: "0x163ca95208d9f142ec6eC01E49661d9D468c700c"
+                recipient: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18"
+                refund_to: "0x9642438c800e4616b977cf52aa1310725754c807"
+                refund_reason: "deposit below minimum threshold"
+                deadline: "2025-06-16T14:30:00Z"
+                time_when_inactive: "2025-06-16T13:30:00Z"
+                exchange_rate: "0.999945"
+                fees:
+                  platform_fee_bps: 0
+                  platform_fee: "0"
+                  partner_fee_bps: 0
+                  partner_fee: "0"
+                  total_fee: "0"
+                  net_output: "99994500"
+                transitions:
+                  - status: "INCOMPLETE_DEPOSIT"
+                    timestamp: "2025-06-15T14:31:00Z"
+                created_at: "2025-06-15T14:30:00Z"
+                updated_at: "2025-06-15T14:31:00Z"
+        "400":
+          description: Invalid quote ID format
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error:
+                  code: "INVALID_QUOTE_ID"
+                  message: "quote ID must be a valid UUID"
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Quote not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error:
+                  code: "QUOTE_NOT_FOUND"
+                  message: "quote not found"
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds until the next request is allowed
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/partner/rotate-key:
+    post:
+      operationId: rotateApiKey
+      summary: Rotate own API key
+      description: |
+        Generates a new API key for the authenticated partner. The previous key is
+        immediately invalidated. The new key is returned in the response and will
+        not be shown again -- store it securely.
+      tags:
+        - Partner
+      responses:
+        "200":
+          description: New API key (shown only once)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RotateKeyResponse"
+              example:
+                api_key: "sk_live_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"
+                api_key_prefix: "sk_live_a1b2"
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/partner/me:
+    get:
+      operationId: getPartnerInfo
+      summary: Get own partner info
+      description: |
+        Returns the authenticated partner's profile including configuration and fee settings.
+
+        Notes:
+        - `affiliate_recipient`: NEAR account for upstream app fees. If missing, `POST /v1/swap/estimate` and `POST /v1/swap/quote` fail until an administrator sets it or migrations backfill it.
+        - `referral_tag` is platform-managed (currently `l2pass`).
+      tags:
+        - Partner
+      responses:
+        "200":
+          description: Partner details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Partner"
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/partner/transactions:
+    get:
+      operationId: listTransactions
+      summary: List partner transactions
+      description: |
+        Returns a paginated list of the partner's swap transactions.
+        Supports filtering by status, date range, and free-text search.
+        Uses cursor-based pagination for consistent results.
+      tags:
+        - Partner
+      parameters:
+        - name: cursor
+          in: query
+          description: Opaque pagination cursor returned from a previous response
+          schema:
+            type: string
+        - name: limit
+          in: query
+          description: Maximum number of transactions to return
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: status
+          in: query
+          description: Filter by swap status
+          schema:
+            type: string
+            enum:
+              - PENDING
+              - DEPOSIT_RECEIVED
+              - SWAP_IN_PROGRESS
+              - COMPLETED
+              - FAILED
+              - REFUNDED
+              - INCOMPLETE_DEPOSIT
+        - name: from
+          in: query
+          description: Filter transactions created after this timestamp
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          description: Filter transactions created before this timestamp
+          schema:
+            type: string
+            format: date-time
+        - name: search
+          in: query
+          description: Free-text search across transaction fields
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Paginated transaction list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionListResponse"
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /v1/partner/analytics:
+    get:
+      operationId: getAnalytics
+      summary: Get swap analytics
+      description: |
+        Returns aggregated swap metrics for the authenticated partner over a specified
+        time period, including total volume, success rate, popular trading pairs,
+        and daily volume breakdown.
+      tags:
+        - Partner
+      parameters:
+        - name: period
+          in: query
+          description: Time period for analytics aggregation
+          schema:
+            type: string
+            enum:
+              - "24h"
+              - "7d"
+              - "30d"
+            default: "24h"
+      responses:
+        "200":
+          description: Aggregated swap metrics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PartnerAnalyticsResponse"
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+webhooks:
+  swapStatusUpdate:
+    post:
+      operationId: handleSwapStatusWebhook
+      summary: Swap status update
+      description: |
+        Sent to your configured webhook URL whenever a swap changes status.
+        Verify the `X-Webhook-Signature` header before processing.
+      tags:
+        - Webhooks
+      parameters:
+        - name: X-Webhook-Signature
+          in: header
+          required: true
+          description: "HMAC-SHA256 signature in format: `t={timestamp},v1={hex_hmac}`"
+          schema:
+            type: string
+          example: "t=1700000000,v1=5d41402abc4b2a76b9719d911017c592"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookPayload"
+            example:
+              event_id: "evt_a1b2c3d4e5f6"
+              event_type: "swap.status_changed"
+              timestamp: "2025-06-15T14:31:00Z"
+              data:
+                quote_id: "550e8400-e29b-41d4-a716-446655440000"
+                status: "INCOMPLETE_DEPOSIT"
+                origin_asset: "ethereum:USDC"
+                dest_asset: "arbitrum:USDC"
+                amount_in: "100000000"
+                min_amount_in: "95000000"
+                deposited_amount: "50000000"
+                amount_out: "99994500"
+                min_amount_out: "99894505"
+                deposit_address: "0x163ca95208d9f142ec6eC01E49661d9D468c700c"
+                recipient: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18"
+                refund_to: "0x9642438c800e4616b977cf52aa1310725754c807"
+                refund_reason: "deposit below minimum threshold"
+                deadline: "2025-06-16T14:30:00Z"
+                time_when_inactive: "2025-06-16T13:30:00Z"
+                exchange_rate: "0.999945"
+                fees:
+                  platform_fee_bps: 0
+                  platform_fee: "0"
+                  partner_fee_bps: 0
+                  partner_fee: "0"
+                  total_fee: "0"
+                  net_output: "99994500"
+                transitions:
+                  - status: "INCOMPLETE_DEPOSIT"
+                    timestamp: "2025-06-15T14:31:00Z"
+                created_at: "2025-06-15T14:30:00Z"
+                updated_at: "2025-06-15T14:31:00Z"
+      responses:
+        "200":
+          description: Webhook processed successfully. Return any 2xx status to acknowledge receipt.
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Partner API key provided during onboarding
+
+  schemas:
+    Error:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: object
+          required:
+            - code
+            - message
+          properties:
+            code:
+              type: string
+              description: Machine-readable error code
+              example: "INVALID_ASSET"
+            message:
+              type: string
+              description: Human-readable error message
+              example: "invalid asset ids: origin_asset=ethereum-usdc, dest_asset=arbitrum-usdt"
+
+    Asset:
+      type: object
+      required:
+        - id
+        - chain
+        - symbol
+        - name
+        - decimals
+        - is_active
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          description: Unique asset identifier in `chain:symbol` format. Use this exact value in swap requests.
+          example: "ethereum:USDC"
+        chain:
+          type: string
+          description: Blockchain network
+          example: "ethereum"
+        symbol:
+          type: string
+          description: Token symbol
+          example: "USDC"
+        name:
+          type: string
+          description: Full token name
+          example: "USD Coin"
+        decimals:
+          type: integer
+          description: Token decimal places
+          example: 6
+        is_active:
+          type: boolean
+          description: Whether the asset is currently available for swaps
+          example: true
+        created_at:
+          type: string
+          format: date-time
+          description: When the asset was added
+          example: "2025-01-15T10:00:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          description: When the asset was last updated
+          example: "2025-01-15T10:00:00Z"
+
+    SwapRequest:
+      type: object
+      required:
+        - origin_asset
+        - dest_asset
+        - amount
+        - decimals
+        - recipient
+      properties:
+        origin_asset:
+          type: string
+          description: Source asset identifier. Use the exact `id` returned by `GET /v1/assets`.
+          example: "ethereum:USDC"
+        dest_asset:
+          type: string
+          description: Destination asset identifier. Use the exact `id` returned by `GET /v1/assets`.
+          example: "arbitrum:USDC"
+        amount:
+          type: string
+          description: Amount in the origin token's smallest units (arbitrary precision)
+          example: "100000000"
+        decimals:
+          type: integer
+          description: Decimal places of the origin token
+          example: 6
+        recipient:
+          type: string
+          description: Destination address to receive swapped tokens
+          example: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18"
+        refund_to:
+          type:
+            - string
+            - "null"
+          description: Address for refunds if the swap fails. Uses partner's default refund address if omitted.
+          example: "0xAbC1230001112223334445556667778889990000"
+
+    FeeBreakdown:
+      type: object
+      required:
+        - platform_fee_bps
+        - platform_fee
+        - partner_fee_bps
+        - partner_fee
+        - total_fee
+        - net_output
+      properties:
+        platform_fee_bps:
+          type: integer
+          description: Platform fee in basis points
+          example: 50
+        platform_fee:
+          type: string
+          description: Platform fee amount in destination token's smallest units
+          example: "500000"
+        partner_fee_bps:
+          type: integer
+          description: Partner fee in basis points
+          example: 100
+        partner_fee:
+          type: string
+          description: Partner fee amount in destination token's smallest units
+          example: "1000000"
+        total_fee:
+          type: string
+          description: Total fees (platform + partner) in destination token's smallest units
+          example: "1500000"
+        net_output:
+          type: string
+          description: Output amount after all fees in destination token's smallest units
+          example: "98500000"
+
+    SwapEstimateResponse:
+      type: object
+      required:
+        - quote_id
+        - origin_asset
+        - dest_asset
+        - amount_in
+        - amount_out
+        - min_amount_out
+        - exchange_rate
+        - fees
+        - time_estimate_seconds
+        - created_at
+      properties:
+        quote_id:
+          type: string
+          format: uuid
+          description: Unique quote identifier
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        origin_asset:
+          type: string
+          description: Source asset identifier
+          example: "ethereum:USDC"
+        dest_asset:
+          type: string
+          description: Destination asset identifier
+          example: "arbitrum:USDC"
+        amount_in:
+          type: string
+          description: Input amount in origin token's smallest units
+          example: "100000000"
+        amount_out:
+          type: string
+          description: Estimated output amount before fees in destination token's smallest units
+          example: "100000000"
+        min_amount_out:
+          type: string
+          description: Minimum guaranteed output amount (after slippage protection)
+          example: "99500000"
+        exchange_rate:
+          type: string
+          description: Exchange rate between origin and destination tokens
+          example: "1.0000"
+        fees:
+          $ref: "#/components/schemas/FeeBreakdown"
+        time_estimate_seconds:
+          type: integer
+          description: Estimated time to complete the swap in seconds
+          example: 120
+        created_at:
+          type: string
+          format: date-time
+          description: When the estimate was generated
+          example: "2025-06-15T14:30:00Z"
+
+    SwapQuoteResponse:
+      description: A binding swap quote with a deposit address. Extends SwapEstimateResponse.
+      allOf:
+        - $ref: "#/components/schemas/SwapEstimateResponse"
+        - type: object
+          required:
+            - deposit_address
+            - deadline
+          properties:
+            deposit_address:
+              type: string
+              description: Address to send the origin tokens to
+              example: "0x1234567890abcdef1234567890abcdef12345678"
+            deadline:
+              type: string
+              format: date-time
+              description: Deadline by which the deposit must be received
+              example: "2025-06-15T14:45:00Z"
+            min_amount_in:
+              type: string
+              description: Minimum input amount accepted by the upstream provider before the deposit is treated as incomplete
+              example: "95000000"
+            time_when_inactive:
+              type: string
+              format: date-time
+              description: Time after which the quote is considered inactive for deposit monitoring
+              example: "2025-06-16T13:30:00Z"
+
+    SwapStatusResponse:
+      type: object
+      required:
+        - quote_id
+        - status
+        - origin_asset
+        - dest_asset
+        - amount_in
+        - recipient
+        - refund_to
+        - fees
+        - transitions
+        - created_at
+        - updated_at
+      properties:
+        quote_id:
+          type: string
+          format: uuid
+          description: Unique quote identifier
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        status:
+          type: string
+          description: Current swap status
+          enum:
+            - CREATED
+            - PENDING
+            - DEPOSIT_RECEIVED
+            - SWAP_IN_PROGRESS
+            - COMPLETED
+            - FAILED
+            - REFUNDED
+            - INCOMPLETE_DEPOSIT
+          example: "COMPLETED"
+        origin_asset:
+          type: string
+          description: Source asset identifier
+          example: "ethereum:USDC"
+        dest_asset:
+          type: string
+          description: Destination asset identifier
+          example: "arbitrum:USDC"
+        amount_in:
+          type: string
+          description: Input amount in origin token's smallest units
+          example: "100000000"
+        min_amount_in:
+          type:
+            - string
+            - "null"
+          description: Minimum input amount accepted before the deposit is treated as incomplete
+          example: "95000000"
+        deposited_amount:
+          type:
+            - string
+            - "null"
+          description: Amount actually observed on the deposit address in the origin token's smallest units
+          example: "50000000"
+        amount_out:
+          type:
+            - string
+            - "null"
+          description: Actual output amount (available after completion)
+          example: "99800000"
+        min_amount_out:
+          type:
+            - string
+            - "null"
+          description: Minimum guaranteed output amount
+          example: "99500000"
+        deposit_address:
+          type:
+            - string
+            - "null"
+          description: Deposit address (available after quote creation)
+          example: "0x1234567890abcdef1234567890abcdef12345678"
+        recipient:
+          type: string
+          description: Destination address receiving swapped tokens
+          example: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18"
+        refund_to:
+          type: string
+          description: Address for refunds if the swap fails
+          example: "0xAbC1230001112223334445556667778889990000"
+        refund_reason:
+          type:
+            - string
+            - "null"
+          description: Upstream-provided reason explaining why the swap was refunded or marked incomplete
+          example: "deposit below minimum threshold"
+        deadline:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: Deposit deadline
+          example: "2025-06-15T14:45:00Z"
+        time_when_inactive:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: Time after which the quote is considered inactive for deposit monitoring
+          example: "2025-06-16T13:30:00Z"
+        exchange_rate:
+          type:
+            - string
+            - "null"
+          description: Exchange rate between origin and destination tokens
+          example: "1.0000"
+        fees:
+          $ref: "#/components/schemas/FeeBreakdown"
+        transitions:
+          type: array
+          description: Chronological list of status transitions
+          items:
+            $ref: "#/components/schemas/StatusTransition"
+        created_at:
+          type: string
+          format: date-time
+          description: When the quote was created
+          example: "2025-06-15T14:30:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          description: When the status was last updated
+          example: "2025-06-15T14:32:00Z"
+
+    StatusTransition:
+      type: object
+      required:
+        - status
+        - timestamp
+      properties:
+        status:
+          type: string
+          description: The status transitioned to
+          example: "DEPOSIT_RECEIVED"
+        timestamp:
+          type: string
+          format: date-time
+          description: When the transition occurred
+          example: "2025-06-15T14:31:00Z"
+
+    TransactionListResponse:
+      type: object
+      required:
+        - transactions
+      properties:
+        transactions:
+          type: array
+          description: List of transaction summaries
+          items:
+            $ref: "#/components/schemas/TransactionSummary"
+        next_cursor:
+          type:
+            - string
+            - "null"
+          description: Cursor for the next page. Null if no more results.
+          example: "eyJjcmVhdGVkX2F0IjoiMjAyNS0wNi0xNVQxNDozMDowMFoiLCJpZCI6IjU1MGU4NDAwLWUyOWItNDFkNC1hNzE2LTQ0NjY1NTQ0MDAwMCJ9"
+
+    TransactionSummary:
+      type: object
+      required:
+        - id
+        - origin_asset
+        - dest_asset
+        - amount_in
+        - status
+        - recipient
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Transaction identifier
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        origin_asset:
+          type: string
+          description: Source asset identifier
+          example: "ethereum:USDC"
+        dest_asset:
+          type: string
+          description: Destination asset identifier
+          example: "arbitrum:USDC"
+        amount_in:
+          type: string
+          description: Input amount in origin token's smallest units
+          example: "100000000"
+        amount_out:
+          type:
+            - string
+            - "null"
+          description: Actual output amount (available after completion)
+          example: "99800000"
+        status:
+          type: string
+          description: Current swap status
+          example: "COMPLETED"
+        deposit_address:
+          type:
+            - string
+            - "null"
+          description: Deposit address
+          example: "0x1234567890abcdef1234567890abcdef12345678"
+        recipient:
+          type: string
+          description: Destination address receiving swapped tokens
+          example: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18"
+        created_at:
+          type: string
+          format: date-time
+          description: When the transaction was created
+          example: "2025-06-15T14:30:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          description: When the transaction was last updated
+          example: "2025-06-15T14:32:00Z"
+
+    PartnerAnalyticsResponse:
+      type: object
+      required:
+        - period
+        - total_swaps
+        - completed_swaps
+        - active_swaps
+        - total_volume
+        - success_rate
+        - popular_pairs
+        - volume_by_day
+      properties:
+        period:
+          type: string
+          description: The analytics time period
+          enum:
+            - "24h"
+            - "7d"
+            - "30d"
+          example: "24h"
+        total_swaps:
+          type: integer
+          format: int64
+          description: Total number of swaps in the period
+          example: 156
+        completed_swaps:
+          type: integer
+          format: int64
+          description: Number of successfully completed swaps
+          example: 142
+        active_swaps:
+          type: integer
+          format: int64
+          description: Number of currently active (in-progress) swaps
+          example: 8
+        total_volume:
+          type: string
+          description: Total swap volume in USD (arbitrary precision)
+          example: "1250000000000"
+        success_rate:
+          type: number
+          format: double
+          description: Percentage of swaps that completed successfully (0-100)
+          example: 91.03
+        popular_pairs:
+          type: array
+          description: Most frequently traded asset pairs
+          items:
+            $ref: "#/components/schemas/TradingPair"
+        volume_by_day:
+          type: array
+          description: Daily volume breakdown for the period
+          items:
+            $ref: "#/components/schemas/DailyVolume"
+
+    TradingPair:
+      type: object
+      required:
+        - origin
+        - destination
+        - count
+      properties:
+        origin:
+          type: string
+          description: Origin asset identifier
+          example: "ethereum:USDC"
+        destination:
+          type: string
+          description: Destination asset identifier
+          example: "arbitrum:USDC"
+        count:
+          type: integer
+          format: int64
+          description: Number of swaps for this pair
+          example: 45
+
+    DailyVolume:
+      type: object
+      required:
+        - date
+        - volume
+        - count
+      properties:
+        date:
+          type: string
+          description: Date in YYYY-MM-DD format
+          example: "2025-06-15"
+        volume:
+          type: string
+          description: Total volume for the day in USD
+          example: "450000000000"
+        count:
+          type: integer
+          format: int64
+          description: Number of swaps for the day
+          example: 52
+
+    Partner:
+      type: object
+      required:
+        - id
+        - name
+        - slug
+        - api_key_prefix
+        - referral_tag
+        - is_active
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Partner identifier
+          example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        name:
+          type: string
+          description: Partner display name
+          example: "Acme DeFi"
+        slug:
+          type: string
+          description: URL-safe partner identifier
+          example: "acme-defi"
+        api_key_prefix:
+          type: string
+          description: First characters of the active API key (for identification)
+          example: "sk_live_a1b2"
+        referral_tag:
+          type: string
+          description: Platform-managed referral tag sent upstream. Currently fixed to `l2pass`.
+          example: "l2pass"
+        affiliate_recipient:
+          type:
+            - string
+            - "null"
+          description: Partner-specific NEAR affiliate recipient for upstream app fees. Null means not set yet; estimate and quote will fail until backfilled.
+          example: "l2pass.near"
+        default_refund_address:
+          type:
+            - string
+            - "null"
+          description: Default refund address used when none is specified in swap requests
+          example: "0xAbC1230001112223334445556667778889990000"
+        webhook_url:
+          type:
+            - string
+            - "null"
+          description: URL to receive webhook notifications
+          example: "https://api.acme.com/webhooks/l2pass"
+        platform_fee_bps:
+          type:
+            - integer
+            - "null"
+          description: Custom platform fee override in basis points (null = default)
+          example: 50
+        partner_fee_bps:
+          type:
+            - integer
+            - "null"
+          description: Partner fee in basis points (earned by the partner on each swap)
+          example: 100
+        rate_limit_quote:
+          type:
+            - integer
+            - "null"
+          description: Custom rate limit for quote endpoints (requests per minute, null = default)
+          example: 60
+        rate_limit_status:
+          type:
+            - integer
+            - "null"
+          description: Custom rate limit for status endpoints (requests per minute, null = default)
+          example: 120
+        is_active:
+          type: boolean
+          description: Whether the partner account is active
+          example: true
+        created_at:
+          type: string
+          format: date-time
+          description: When the partner was onboarded
+          example: "2025-01-10T09:00:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          description: When the partner profile was last updated
+          example: "2025-06-01T12:00:00Z"
+
+    RotateKeyResponse:
+      type: object
+      required:
+        - api_key
+        - api_key_prefix
+      properties:
+        api_key:
+          type: string
+          description: The new API key. Store it securely -- it will not be shown again.
+          example: "sk_live_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"
+        api_key_prefix:
+          type: string
+          description: First characters of the new API key (for identification)
+          example: "sk_live_a1b2"
+
+    WebhookPayload:
+      type: object
+      required:
+        - event_id
+        - event_type
+        - timestamp
+        - data
+      properties:
+        event_id:
+          type: string
+          description: Unique event identifier for idempotency
+          example: "evt_a1b2c3d4e5f6"
+        event_type:
+          type: string
+          description: Type of event
+          enum:
+            - swap.status_changed
+          example: "swap.status_changed"
+        timestamp:
+          type: string
+          format: date-time
+          description: When the event occurred
+          example: "2025-06-15T14:32:00Z"
+        data:
+          $ref: "#/components/schemas/SwapStatusResponse"
