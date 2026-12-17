@@ -16,6 +16,13 @@ export type TransactionSummary = components["schemas"]["TransactionSummary"];
 export type PartnerAnalyticsResponse = components["schemas"]["PartnerAnalyticsResponse"];
 export type TradingPair = components["schemas"]["TradingPair"];
 export type DailyVolume = components["schemas"]["DailyVolume"];
-export type Partner = components["schemas"]["Partner"];
+/** Your profile from `GET`/`PATCH /v1/partner/me`: commission, fees per route category, webhook URL, rate limits. */
+export type PartnerProfile = components["schemas"]["PartnerMe"];
+/** Effective fees for one route category (item of `PartnerProfile.fee_schedule`). */
+export type FeeCategory = components["schemas"]["FeeCategory"];
+/** Error body of 4xx/5xx responses. */
+export type ApiErrorBody = components["schemas"]["Error"];
+/** @deprecated Renamed to {@link PartnerProfile}; the profile no longer includes internal settings. */
+export type Partner = PartnerProfile;
 export type RotateKeyResponse = components["schemas"]["RotateKeyResponse"];
 export type WebhookPayload = components["schemas"]["WebhookPayload"];

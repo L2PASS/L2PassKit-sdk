@@ -13,7 +13,17 @@ export const SwapStatus = {
   FAILED: "FAILED",
   REFUNDED: "REFUNDED",
   INCOMPLETE_DEPOSIT: "INCOMPLETE_DEPOSIT",
+  /** No deposit by the deadline. Can still move on if a late deposit arrives within 24 hours. */
+  EXPIRED: "EXPIRED",
 } as const;
+
+/** Statuses after which the swap does not change (EXPIRED only changes if a late deposit arrives). */
+export const FinalSwapStatuses: readonly SwapStatusCode[] = [
+  SwapStatus.COMPLETED,
+  SwapStatus.REFUNDED,
+  SwapStatus.FAILED,
+  SwapStatus.EXPIRED,
+];
 
 export type SwapStatusCode = (typeof SwapStatus)[keyof typeof SwapStatus];
 
@@ -26,6 +36,7 @@ export const TransactionListStatus = {
   FAILED: "FAILED",
   REFUNDED: "REFUNDED",
   INCOMPLETE_DEPOSIT: "INCOMPLETE_DEPOSIT",
+  EXPIRED: "EXPIRED",
 } as const;
 
 export type TransactionListStatusCode = (typeof TransactionListStatus)[keyof typeof TransactionListStatus];

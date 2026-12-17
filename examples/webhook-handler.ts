@@ -36,7 +36,8 @@ app.post("/webhooks/swapkit", express.raw({ type: "application/json" }), (req, r
     return;
   }
 
-  // Parse the verified payload
+  // Parse the verified payload. Delivery is at least once and can be out of order:
+  // skip events you have already handled (event.event_id) and use event.data.updated_at.
   const event: WebhookPayload = JSON.parse(req.body.toString());
 
   console.log(`Received event: ${event.event_type}`);
@@ -57,10 +58,12 @@ app.post("/webhooks/swapkit", express.raw({ type: "application/json" }), (req, r
       console.log("Swap refunded.");
       break;
     case "INCOMPLETE_DEPOSIT":
-      console.log("Deposit was below the minimum threshold.");
-      console.log(`Deposited: ${event.data.deposited_amount}`);
-      console.log(`Minimum needed: ${event.data.min_amount_in}`);
-      console.log(`Reason: ${event.data.refund_reason}`);
+      // Less than amount_in arrived. The rest can still come before the deadline;
+      // otherwise the deposit is refunded and a REFUNDED event follows.
+      console.log(`Deposited so far: ${event.data.deposited_amount} of ${event.data.amount_in}`);
+      break;
+    case "EXPIRED":
+      console.log("No deposit by the deadline.");
       break;
   }
 

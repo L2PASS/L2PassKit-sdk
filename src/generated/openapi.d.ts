@@ -13,7 +13,7 @@ export interface paths {
         };
         /**
          * List supported assets
-         * @description Returns all active stablecoin assets available for swaps across supported chains. Use each asset's exact `id` value in swap requests.
+         * @description Returns all active assets (stablecoins and other tokens) available for swaps across supported chains. Use each asset's exact `id` value in swap requests.
          */
         get: operations["listAssets"];
         put?: never;
@@ -38,6 +38,9 @@ export interface paths {
          * @description Returns a dry quote (preview) with estimated output amount, fees, and exchange rate.
          *     No deposit address is created -- use this to display quotes to users before committing.
          *     Estimates are not guaranteed and may change by the time a quote is created.
+         *     The `quote_id` of an estimate is for reference only: it cannot be tracked (its status
+         *     stays `CREATED`), and estimates are deleted after 30 days. Create a quote to get a swap
+         *     you can track.
          */
         post: operations["estimateSwap"];
         delete?: never;
@@ -57,8 +60,15 @@ export interface paths {
         put?: never;
         /**
          * Create a swap quote with deposit address
-         * @description Creates a binding swap quote and returns a deposit address. The user must
-         *     send exactly the specified amount to the deposit address before the deadline.
+         * @description Creates a swap and returns a deposit address. Swaps are exact-input: the user sends
+         *     exactly `amount_in` of the origin token to `deposit_address` before `deadline`
+         *     (on Stellar, with `deposit_memo`).
+         *
+         *     - A smaller deposit is not swapped and is refunded to `refund_to` after the deadline.
+         *     - A larger deposit is swapped for `amount_in`; the excess is refunded to `refund_to`.
+         *     - The swap executes once the deposit is confirmed on the origin chain. If the output
+         *       would then be below `min_amount_out` (price moved more than `slippage_bps`), the
+         *       deposit is refunded.
          *
          *     Once created, the swap lifecycle is tracked automatically. Configure webhooks
          *     to receive real-time status updates, or poll the status endpoint.
@@ -82,10 +92,10 @@ export interface paths {
          * @description Returns the current status of a swap along with its full transition history.
          *     Use this to track swap progress or as a fallback if webhooks are not configured.
          *
-         *     **INCOMPLETE_DEPOSIT** means the upstream provider has not yet seen a sufficient deposit.
-         *     The status can advance (for example to **COMPLETED**) if further funds arrive before the
-         *     quote **deadline**. Poll this endpoint or rely on webhooks until the swap reaches a
-         *     terminal state (**COMPLETED**, **FAILED**, or **REFUNDED**).
+         *     Final statuses are **COMPLETED**, **REFUNDED** and **FAILED**. **EXPIRED** (no deposit by
+         *     the deadline) is final too, unless a late deposit arrives within 24 hours.
+         *     **INCOMPLETE_DEPOSIT** is not final: the rest can arrive before the deadline, otherwise the
+         *     deposit is refunded. See **Swap statuses** in the introduction.
          */
         get: operations["getSwapStatus"];
         put?: never;
@@ -126,12 +136,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get own partner info
-         * @description Returns the authenticated partner's profile including configuration and fee settings.
-         *
-         *     Notes:
-         *     - `affiliate_recipient`: NEAR account for upstream app fees. If missing, `POST /v1/swap/estimate` and `POST /v1/swap/quote` fail until an administrator sets it or migrations backfill it.
-         *     - `referral_tag` is platform-managed (currently `l2pass`).
+         * Get your profile
+         * @description Returns your profile: commission and its maximum, fees per route category (`fee_schedule`),
+         *     webhook URL and rate limits. All values are effective. Only `partner_fee_bps` can be changed
+         *     by you (`PATCH /v1/partner/me`); the rest is set by L2Pass.
          */
         get: operations["getPartnerInfo"];
         put?: never;
@@ -139,7 +147,13 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Set your commission
+         * @description Sets your commission (`partner_fee_bps`), the only field a partner can change. Allowed range is
+         *     0 to `partner_fee_bps_max` from `GET /v1/partner/me`. Applies to quotes created after the change.
+         *     Returns the updated profile with the new `fee_schedule`.
+         */
+        patch: operations["setOwnCommission"];
         trace?: never;
     };
     "/v1/partner/transactions": {
@@ -270,6 +284,10 @@ export interface components {
              */
             updated_at: string;
         };
+        /**
+         * @description Body of `POST /v1/swap/estimate` and `POST /v1/swap/quote`. Only these fields are
+         *     accepted: an unknown field returns `400 INVALID_REQUEST` naming it.
+         */
         SwapRequest: {
             /**
              * @description Source asset identifier. Use the exact `id` returned by `GET /v1/assets`.
@@ -282,70 +300,120 @@ export interface components {
              */
             dest_asset: string;
             /**
-             * @description Amount in the origin token's smallest units (arbitrary precision)
+             * @description Amount to swap, an integer string in the origin token's smallest units (no decimal point).
+             *     For 100 USDC with 6 decimals send `"100000000"`.
              * @example 100000000
              */
             amount: string;
             /**
-             * @description Decimal places of the origin token
+             * @description Optional check of your unit conversion: the origin token's decimals as you used them
+             *     for `amount`. If it does not match the asset, the request fails with `INVALID_AMOUNT`
+             *     instead of swapping a wrong amount. Omit it to skip the check.
              * @example 6
              */
-            decimals: number;
+            decimals?: number;
             /**
-             * @description Destination address to receive swapped tokens
+             * @description How far below the quoted output the result may be, in basis points. The swap executes
+             *     after the deposit is confirmed on the origin chain; if the output is then below
+             *     `min_amount_out`, the deposit is refunded. 5 bps (the default) suits stablecoin routes;
+             *     volatile pairs need more, depending on liquidity and how long the origin chain takes
+             *     to confirm.
+             * @default 5
+             * @example 5
+             */
+            slippage_bps?: number;
+            /**
+             * @description Address on the destination chain that receives the output. Its format is checked by
+             *     NEAR Intents 1Click (`UPSTREAM_VALIDATION` if invalid). On Stellar it needs a trustline
+             *     for the token, except XLM.
              * @example 0x742d35cc6634c0532925a3b844bc9e7595f2bd18
              */
             recipient: string;
             /**
-             * @description Address for refunds if the swap fails. Uses partner's default refund address if omitted.
+             * @description Refund address on the origin chain, used if the swap fails or the deposit is refunded.
+             *     Required for `/v1/swap/quote`: without it the quote fails with `MISSING_REFUND_ADDRESS`.
+             *     Optional for `/v1/swap/estimate`.
              * @example 0xAbC1230001112223334445556667778889990000
              */
             refund_to?: string | null;
             /**
              * Format: date-time
-             * @description Absolute deposit deadline (RFC3339) forwarded to the quote provider.
-             *     If omitted, the server uses one hour from the time of the request.
-             *     When set, the instant must be between 1 hour and 24 hours from the current server time (inclusive).
+             * @description Deposit deadline (RFC3339). Default: 1 hour from the request. When set, it must be
+             *     1 to 24 hours from now; 5 minutes of clock difference are tolerated.
              * @example 2025-06-16T15:30:00Z
              */
             deadline?: string;
+            /**
+             * @description Set to `true` for a private swap. The swap settles inside NEAR Intents Confidential Intents,
+             *     so no public swap record links the deposit to the payout. The deposit on the origin chain and
+             *     the payout on the destination chain are still regular public transactions.
+             *     Private quotes use the private platform fee for the route, shown in `fees.platform_fee_bps`.
+             * @default false
+             * @example false
+             */
+            private?: boolean;
         };
+        /**
+         * @description Fees of the swap. All are taken from the swap, so `amount_out` already has them deducted.
+         *     `*_bps` are shares of the swap; amounts are in the destination token's smallest units.
+         */
         FeeBreakdown: {
             /**
-             * @description Platform fee in basis points
-             * @example 50
+             * @description L2Pass platform fee in basis points. Depends on the route category: public or private,
+             *     stablecoin/same-asset route (USDC, USDT, DAI on the chains in the NEAR Intents stablecoin list, or the
+             *     same non-stablecoin token across chains, such as ETH to ETH) or other.
+             * @example 5
              */
             platform_fee_bps: number;
             /**
-             * @description Platform fee amount in destination token's smallest units
-             * @example 500000
+             * @description L2Pass fee amount in the destination token's smallest units
+             * @example 50000
              */
             platform_fee: string;
             /**
-             * @description Partner fee in basis points
-             * @example 100
+             * @description Your fee in basis points
+             * @example 10
              */
             partner_fee_bps: number;
             /**
-             * @description Partner fee amount in destination token's smallest units
-             * @example 1000000
+             * @description Your fee amount in the destination token's smallest units
+             * @example 100000
              */
             partner_fee: string;
             /**
-             * @description Total fees (platform + partner) in destination token's smallest units
-             * @example 1500000
+             * @description Infrastructure fee (charged by NEAR Intents 1Click, which executes the swap) in basis points,
+             *     already deducted from `amount_out`. At least 1 bp on stablecoin/same-asset routes and 20 bps on
+             *     other routes; when platform + partner fees exceed that minimum, it equals platform + partner.
+             * @example 20
+             */
+            provider_fee_bps: number;
+            /**
+             * @description Infrastructure fee amount in the destination token's smallest units
+             * @example 200000
+             */
+            provider_fee: string;
+            /**
+             * @description Everything the user pays, in basis points (platform + partner + provider)
+             * @example 35
+             */
+            total_fee_bps: number;
+            /**
+             * @description L2Pass fee + your fee only (`platform_fee + partner_fee`), without `provider_fee`.
+             *     Everything the user pays is `platform_fee + partner_fee + provider_fee` (`total_fee_bps`).
+             * @example 150000
              */
             total_fee: string;
             /**
-             * @description Output amount after all fees in destination token's smallest units
-             * @example 98500000
+             * @description Amount the recipient receives after all fees, in the destination token's smallest units. Equal to `amount_out`
+             * @example 99650000
              */
             net_output: string;
         };
         SwapEstimateResponse: {
             /**
              * Format: uuid
-             * @description Unique quote identifier
+             * @description Quote identifier. For a quote, use it with `GET /v1/swap/status/{quoteId}`. For an
+             *     estimate it is a reference only: its status stays `CREATED` and it is deleted after 30 days.
              * @example 550e8400-e29b-41d4-a716-446655440000
              */
             quote_id: string;
@@ -365,20 +433,26 @@ export interface components {
              */
             amount_in: string;
             /**
-             * @description Estimated output amount before fees in destination token's smallest units
-             * @example 100000000
+             * @description Expected output after all fees (equal to `fees.net_output`), in the destination token's smallest units
+             * @example 99994500
              */
             amount_out: string;
             /**
-             * @description Minimum guaranteed output amount (after slippage protection)
-             * @example 99500000
+             * @description Lowest output accepted at execution (`amount_out` minus `slippage_bps`). Below it the deposit is refunded
+             * @example 99989500
              */
             min_amount_out: string;
             /**
-             * @description Exchange rate between origin and destination tokens
-             * @example 1.0000
+             * @description Destination tokens per 1 origin token, after fees, in whole tokens (decimals applied),
+             *     for display. 8 decimal places from 1 up, 8 significant digits below 1.
+             * @example 0.999945
              */
             exchange_rate: string;
+            /**
+             * @description Whether this is a private (confidential) swap quote
+             * @example false
+             */
+            private?: boolean;
             fees: components["schemas"]["FeeBreakdown"];
             /**
              * @description Estimated time to complete the swap in seconds
@@ -400,14 +474,22 @@ export interface components {
              */
             deposit_address: string;
             /**
+             * @description Memo the user must include with the deposit. Present only on chains where one deposit
+             *     address is shared between swaps (Stellar). A deposit without it cannot be matched to the
+             *     swap. Omitted on other chains.
+             * @example 4815162342
+             */
+            deposit_memo?: string;
+            /**
              * Format: date-time
-             * @description Deadline by which the deposit must be received
-             * @example 2025-06-15T14:45:00Z
+             * @description Deadline by which the deposit must be received (default 1 hour after the request)
+             * @example 2025-06-15T15:30:00Z
              */
             deadline: string;
             /**
-             * @description Minimum input amount accepted by the upstream provider before the deposit is treated as incomplete
-             * @example 95000000
+             * @description Passed through from NEAR Intents 1Click. Swaps here are exact-input: send the full
+             *     `amount_in`, a smaller deposit is refunded after the deadline.
+             * @example 100000000
              */
             min_amount_in?: string;
             /**
@@ -425,12 +507,12 @@ export interface components {
              */
             quote_id: string;
             /**
-             * @description Current swap status. **INCOMPLETE_DEPOSIT** is not necessarily final: additional
-             *     deposits may still complete the swap before the quote deadline.
+             * @description Current swap status, see **Swap statuses** in the introduction. `EXPIRED` means no
+             *     deposit arrived by the deadline; `CREATED` appears only for an estimate's `quote_id`.
              * @example COMPLETED
              * @enum {string}
              */
-            status: "CREATED" | "PENDING" | "DEPOSIT_RECEIVED" | "SWAP_IN_PROGRESS" | "COMPLETED" | "FAILED" | "REFUNDED" | "INCOMPLETE_DEPOSIT";
+            status: "CREATED" | "PENDING" | "DEPOSIT_RECEIVED" | "SWAP_IN_PROGRESS" | "COMPLETED" | "FAILED" | "REFUNDED" | "INCOMPLETE_DEPOSIT" | "EXPIRED";
             /**
              * @description Source asset identifier
              * @example ethereum:USDC
@@ -447,8 +529,8 @@ export interface components {
              */
             amount_in: string;
             /**
-             * @description Minimum input amount accepted before the deposit is treated as incomplete
-             * @example 95000000
+             * @description Passed through from NEAR Intents 1Click. Send the full `amount_in`; a smaller deposit is refunded after the deadline
+             * @example 100000000
              */
             min_amount_in?: string | null;
             /**
@@ -472,6 +554,11 @@ export interface components {
              */
             deposit_address?: string | null;
             /**
+             * @description Memo required with the deposit (Stellar only); omitted on other chains
+             * @example 4815162342
+             */
+            deposit_memo?: string | null;
+            /**
              * @description Destination address receiving swapped tokens
              * @example 0x742d35cc6634c0532925a3b844bc9e7595f2bd18
              */
@@ -481,10 +568,7 @@ export interface components {
              * @example 0xAbC1230001112223334445556667778889990000
              */
             refund_to: string;
-            /**
-             * @description Upstream-provided reason explaining why the swap was refunded or marked incomplete
-             * @example deposit below minimum threshold
-             */
+            /** @description Reason from NEAR Intents 1Click why the swap was refunded or marked incomplete */
             refund_reason?: string | null;
             /**
              * Format: date-time
@@ -499,10 +583,15 @@ export interface components {
              */
             time_when_inactive?: string | null;
             /**
-             * @description Exchange rate between origin and destination tokens
-             * @example 1.0000
+             * @description Destination tokens per 1 origin token, after fees, in whole tokens (decimals applied)
+             * @example 0.999945
              */
             exchange_rate?: string | null;
+            /**
+             * @description Whether this is a private (confidential) swap
+             * @example false
+             */
+            private?: boolean;
             fees: components["schemas"]["FeeBreakdown"];
             /** @description Chronological list of status transitions */
             transitions: components["schemas"]["StatusTransition"][];
@@ -569,15 +658,35 @@ export interface components {
              */
             amount_out?: string | null;
             /**
+             * @description Token decimals of the origin asset, for reading `amount_in`. Omitted if the asset is no longer listed
+             * @example 6
+             */
+            origin_decimals?: number;
+            /**
+             * @description Token decimals of the destination asset, for reading `amount_out`. Omitted if the asset is no longer listed
+             * @example 6
+             */
+            dest_decimals?: number;
+            /**
              * @description Current swap status
              * @example COMPLETED
              */
             status: string;
             /**
+             * @description Whether this is a private (confidential) swap
+             * @example false
+             */
+            private?: boolean;
+            /**
              * @description Deposit address
              * @example 0x1234567890abcdef1234567890abcdef12345678
              */
             deposit_address?: string | null;
+            /**
+             * @description Memo required with the deposit (Stellar only); omitted on other chains
+             * @example 4815162342
+             */
+            deposit_memo?: string | null;
             /**
              * @description Destination address receiving swapped tokens
              * @example 0x742d35cc6634c0532925a3b844bc9e7595f2bd18
@@ -617,18 +726,18 @@ export interface components {
             completed_swaps: number;
             /**
              * Format: int64
-             * @description Number of currently active (in-progress) swaps
+             * @description Swaps in `PENDING`, `DEPOSIT_RECEIVED` or `SWAP_IN_PROGRESS`
              * @example 8
              */
             active_swaps: number;
             /**
-             * @description Total swap volume in USD (arbitrary precision)
-             * @example 1250000000000
+             * @description Volume of completed swaps in USD (decimal string, 2 decimals), from NEAR Intents 1Click prices of the swapped amounts
+             * @example 125000.50
              */
             total_volume: string;
             /**
              * Format: double
-             * @description Percentage of swaps that completed successfully (0-100)
+             * @description `completed_swaps` as a percentage of `total_swaps` (0-100). `total_swaps` includes quotes that expired without a deposit
              * @example 91.03
              */
             success_rate: number;
@@ -662,8 +771,8 @@ export interface components {
              */
             date: string;
             /**
-             * @description Total volume for the day in USD
-             * @example 450000000000
+             * @description Volume of completed swaps that day in USD (decimal string, 2 decimals)
+             * @example 4500.00
              */
             volume: string;
             /**
@@ -673,7 +782,11 @@ export interface components {
              */
             count: number;
         };
-        Partner: {
+        /**
+         * @description Your own profile. All values are effective (server defaults applied). Only `partner_fee_bps`
+         *     can be changed by you (`PATCH /v1/partner/me`); everything else is set by L2Pass.
+         */
+        PartnerMe: {
             /**
              * Format: uuid
              * @description Partner identifier
@@ -696,50 +809,41 @@ export interface components {
              */
             api_key_prefix: string;
             /**
-             * @description Platform-managed referral tag sent upstream. Currently fixed to `l2pass`.
-             * @example l2pass
-             */
-            referral_tag: string;
-            /**
-             * @description Partner-specific NEAR affiliate recipient for upstream app fees. Null means not set yet; estimate and quote will fail until backfilled.
-             * @example l2pass.near
-             */
-            affiliate_recipient?: string | null;
-            /**
-             * @description Default refund address used when none is specified in swap requests
-             * @example 0xAbC1230001112223334445556667778889990000
-             */
-            default_refund_address?: string | null;
-            /**
-             * @description URL to receive webhook notifications
-             * @example https://api.acme.com/webhooks/l2pass
-             */
-            webhook_url?: string | null;
-            /**
-             * @description Custom platform fee override in basis points (null = default)
-             * @example 50
-             */
-            platform_fee_bps?: number | null;
-            /**
-             * @description Partner fee in basis points (earned by the partner on each swap)
-             * @example 100
-             */
-            partner_fee_bps?: number | null;
-            /**
-             * @description Custom rate limit for quote endpoints (requests per minute, null = default)
-             * @example 60
-             */
-            rate_limit_quote?: number | null;
-            /**
-             * @description Custom rate limit for status endpoints (requests per minute, null = default)
-             * @example 120
-             */
-            rate_limit_status?: number | null;
-            /**
              * @description Whether the partner account is active
              * @example true
              */
             is_active: boolean;
+            /**
+             * @description Your commission in basis points, charged on every swap. Change it with `PATCH /v1/partner/me`
+             * @example 10
+             */
+            partner_fee_bps: number;
+            /**
+             * @description Highest commission you can set with `PATCH /v1/partner/me`
+             * @example 100
+             */
+            partner_fee_bps_max: number;
+            /**
+             * @description Effective fees for each route category, in the order public_stable, public_other,
+             *     private_stable, private_other: what L2Pass and you earn, the infrastructure fee and what the
+             *     end user pays in total. Uses the same rules as quotes.
+             */
+            fee_schedule: components["schemas"]["FeeCategory"][];
+            /**
+             * @description Where L2Pass sends your webhook notifications. Set up by L2Pass on request; omitted when not configured
+             * @example https://api.acme.com/webhooks/l2pass
+             */
+            webhook_url?: string;
+            /**
+             * @description Your limit for `POST /v1/swap/estimate` and `POST /v1/swap/quote`, requests per minute
+             * @example 30
+             */
+            rate_limit_quote: number;
+            /**
+             * @description Your limit for `GET /v1/swap/status`, requests per minute
+             * @example 60
+             */
+            rate_limit_status: number;
             /**
              * Format: date-time
              * @description When the partner was onboarded
@@ -752,6 +856,49 @@ export interface components {
              * @example 2025-06-01T12:00:00Z
              */
             updated_at: string;
+        };
+        /** @description Effective fees for one route category, in basis points */
+        FeeCategory: {
+            /**
+             * @example public_stable
+             * @enum {string}
+             */
+            category: "public_stable" | "public_other" | "private_stable" | "private_other";
+            /**
+             * @description Private swap (`"private": true` in the request)
+             * @example false
+             */
+            private: boolean;
+            /**
+             * @description Stablecoin route (USDC, USDT, DAI on the chains in the NEAR Intents stablecoin list) or the same non-stablecoin token across chains
+             * @example true
+             */
+            stable: boolean;
+            /**
+             * @description L2Pass platform fee
+             * @example 0
+             */
+            platform_fee_bps: number;
+            /**
+             * @description Your fee
+             * @example 10
+             */
+            partner_fee_bps: number;
+            /**
+             * @description Infrastructure fee (NEAR Intents 1Click). Equals platform + partner fee, but at least `provider_min_fee_bps`
+             * @example 10
+             */
+            provider_fee_bps: number;
+            /**
+             * @description What the end user pays with no platform or partner fee (1 bp on stable routes, 20 bps on others)
+             * @example 1
+             */
+            provider_min_fee_bps: number;
+            /**
+             * @description Everything the end user pays (platform + partner + provider), deducted from the swap output
+             * @example 20
+             */
+            total_fee_bps: number;
         };
         RotateKeyResponse: {
             /**
@@ -767,8 +914,8 @@ export interface components {
         };
         WebhookPayload: {
             /**
-             * @description Unique event identifier for idempotency
-             * @example evt_a1b2c3d4e5f6
+             * @description Unique event identifier (UUID), the same in every retry. Use it to deduplicate
+             * @example 7c9e6679-7425-40de-944b-e07fc1f90ae7
              */
             event_id: string;
             /**
@@ -803,7 +950,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description List of supported stablecoin assets */
+            /** @description List of supported assets */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -861,7 +1008,7 @@ export interface operations {
                  *       "origin_asset": "ethereum:USDC",
                  *       "dest_asset": "arbitrum:USDC",
                  *       "amount": "100000000",
-                 *       "decimals": 6,
+                 *       "slippage_bps": 5,
                  *       "recipient": "0x742d35cc6634c0532925a3b844bc9e7595f2bd18"
                  *     }
                  */
@@ -931,7 +1078,7 @@ export interface operations {
                  *       "origin_asset": "ethereum:USDC",
                  *       "dest_asset": "arbitrum:USDC",
                  *       "amount": "100000000",
-                 *       "decimals": 6,
+                 *       "slippage_bps": 5,
                  *       "recipient": "0x742d35cc6634c0532925a3b844bc9e7595f2bd18",
                  *       "refund_to": "0xAbC1230001112223334445556667778889990000"
                  *     }
@@ -960,15 +1107,18 @@ export interface operations {
                      *         "platform_fee": "0",
                      *         "partner_fee_bps": 0,
                      *         "partner_fee": "0",
+                     *         "provider_fee_bps": 1,
+                     *         "provider_fee": "10000",
+                     *         "total_fee_bps": 1,
                      *         "total_fee": "0",
                      *         "net_output": "99994500"
                      *       },
                      *       "time_estimate_seconds": 44,
                      *       "created_at": "2025-06-15T14:30:00Z",
                      *       "deposit_address": "0x163ca95208d9f142ec6eC01E49661d9D468c700c",
-                     *       "deadline": "2025-06-16T14:30:00Z",
-                     *       "min_amount_in": "95000000",
-                     *       "time_when_inactive": "2025-06-16T13:30:00Z"
+                     *       "deadline": "2025-06-15T15:30:00Z",
+                     *       "min_amount_in": "100000000",
+                     *       "time_when_inactive": "2025-06-15T15:30:00Z"
                      *     }
                      */
                     "application/json": components["schemas"]["SwapQuoteResponse"];
@@ -1033,22 +1183,24 @@ export interface operations {
                      *       "origin_asset": "ethereum:USDC",
                      *       "dest_asset": "arbitrum:USDC",
                      *       "amount_in": "100000000",
-                     *       "min_amount_in": "95000000",
+                     *       "min_amount_in": "100000000",
                      *       "deposited_amount": "50000000",
                      *       "amount_out": "99994500",
                      *       "min_amount_out": "99894505",
                      *       "deposit_address": "0x163ca95208d9f142ec6eC01E49661d9D468c700c",
                      *       "recipient": "0x742d35cc6634c0532925a3b844bc9e7595f2bd18",
-                     *       "refund_to": "0x9642438c800e4616b977cf52aa1310725754c807",
-                     *       "refund_reason": "deposit below minimum threshold",
-                     *       "deadline": "2025-06-16T14:30:00Z",
-                     *       "time_when_inactive": "2025-06-16T13:30:00Z",
+                     *       "refund_to": "0xAbC1230001112223334445556667778889990000",
+                     *       "deadline": "2025-06-15T15:30:00Z",
+                     *       "time_when_inactive": "2025-06-15T15:30:00Z",
                      *       "exchange_rate": "0.999945",
                      *       "fees": {
                      *         "platform_fee_bps": 0,
                      *         "platform_fee": "0",
                      *         "partner_fee_bps": 0,
                      *         "partner_fee": "0",
+                     *         "provider_fee_bps": 1,
+                     *         "provider_fee": "10000",
+                     *         "total_fee_bps": 1,
                      *         "total_fee": "0",
                      *         "net_output": "99994500"
                      *       },
@@ -1171,7 +1323,55 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Partner"];
+                    "application/json": components["schemas"]["PartnerMe"];
+                };
+            };
+            /** @description Missing or invalid API key */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    setOwnCommission: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description Your commission in basis points
+                     * @example 10
+                     */
+                    partner_fee_bps: number;
+                };
+            };
+        };
+        responses: {
+            /** @description Commission updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PartnerMe"];
+                };
+            };
+            /** @description Invalid body or commission out of range */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
             /** @description Missing or invalid API key */
@@ -1193,12 +1393,12 @@ export interface operations {
                 /** @description Maximum number of transactions to return */
                 limit?: number;
                 /** @description Filter by swap status */
-                status?: "PENDING" | "DEPOSIT_RECEIVED" | "SWAP_IN_PROGRESS" | "COMPLETED" | "FAILED" | "REFUNDED" | "INCOMPLETE_DEPOSIT";
+                status?: "PENDING" | "DEPOSIT_RECEIVED" | "SWAP_IN_PROGRESS" | "COMPLETED" | "FAILED" | "REFUNDED" | "INCOMPLETE_DEPOSIT" | "EXPIRED";
                 /** @description Filter transactions created after this timestamp */
                 from?: string;
                 /** @description Filter transactions created before this timestamp */
                 to?: string;
-                /** @description Free-text search across transaction fields */
+                /** @description Case-insensitive substring of the quote ID or the recipient address */
                 search?: string;
             };
             header?: never;
@@ -1276,7 +1476,7 @@ export interface operations {
             content: {
                 /**
                  * @example {
-                 *       "event_id": "evt_a1b2c3d4e5f6",
+                 *       "event_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
                  *       "event_type": "swap.status_changed",
                  *       "timestamp": "2025-06-15T14:31:00Z",
                  *       "data": {
@@ -1285,22 +1485,24 @@ export interface operations {
                  *         "origin_asset": "ethereum:USDC",
                  *         "dest_asset": "arbitrum:USDC",
                  *         "amount_in": "100000000",
-                 *         "min_amount_in": "95000000",
+                 *         "min_amount_in": "100000000",
                  *         "deposited_amount": "50000000",
                  *         "amount_out": "99994500",
                  *         "min_amount_out": "99894505",
                  *         "deposit_address": "0x163ca95208d9f142ec6eC01E49661d9D468c700c",
                  *         "recipient": "0x742d35cc6634c0532925a3b844bc9e7595f2bd18",
-                 *         "refund_to": "0x9642438c800e4616b977cf52aa1310725754c807",
-                 *         "refund_reason": "deposit below minimum threshold",
-                 *         "deadline": "2025-06-16T14:30:00Z",
-                 *         "time_when_inactive": "2025-06-16T13:30:00Z",
+                 *         "refund_to": "0xAbC1230001112223334445556667778889990000",
+                 *         "deadline": "2025-06-15T15:30:00Z",
+                 *         "time_when_inactive": "2025-06-15T15:30:00Z",
                  *         "exchange_rate": "0.999945",
                  *         "fees": {
                  *           "platform_fee_bps": 0,
                  *           "platform_fee": "0",
                  *           "partner_fee_bps": 0,
                  *           "partner_fee": "0",
+                 *           "provider_fee_bps": 1,
+                 *           "provider_fee": "10000",
+                 *           "total_fee_bps": 1,
                  *           "total_fee": "0",
                  *           "net_output": "99994500"
                  *         },
