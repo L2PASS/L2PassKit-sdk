@@ -19,7 +19,7 @@ npm install @l2pass/swapkit-sdk
 Use **`createSwapKit`** for grouped methods (`kit.assets.list()`, `kit.swap.quote()`, …). Each call returns the same `{ data, error, response }` shape as [`openapi-fetch`](https://github.com/openapi-ts/openapi-typescript/tree/main/packages/openapi-fetch).
 
 ```typescript
-import { createSwapKit, AnalyticsPeriod, SwapStatus } from "@l2pass/swapkit-sdk";
+import { createSwapKit, AnalyticsPeriod, FinalSwapStatuses } from "@l2pass/swapkit-sdk";
 
 const kit = createSwapKit({
   apiKey: "sk_live_...",
@@ -34,35 +34,44 @@ if (!originAsset || !destAsset) throw new Error("Assets unavailable");
 const { data: estimate } = await kit.swap.estimate({
   origin_asset: originAsset.id,
   dest_asset: destAsset.id,
-  amount: "100000000",
-  decimals: 6,
-  slippage_bps: 25,
+  amount: "100000000", // integer string in smallest units: 100 USDC (6 decimals)
+  decimals: 6, // optional check: must match the origin asset, else INVALID_AMOUNT
   recipient: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18",
 });
-
-// Optional `deadline` (RFC3339): 1h–24h from now; omit to use server default (1h from request time).
-const depositDeadline = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+// estimate.amount_out is already after all fees (equals estimate.fees.net_output).
 
 const { data: quote } = await kit.swap.quote({
   origin_asset: originAsset.id,
   dest_asset: destAsset.id,
   amount: "100000000",
-  decimals: 6,
-  slippage_bps: 25,
   recipient: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18",
   refund_to: "0x9642438c800E4616B977cF52AA1310725754c807",
-  deadline: depositDeadline,
+  // Optional:
+  // slippage_bps: 5,   // default 5; volatile pairs need more
+  // deadline: "...",   // RFC3339, 1 to 24 hours ahead; default 1 hour
+  // private: true,     // confidential swap
 });
 
+// Show the user: send exactly quote.amount_in to quote.deposit_address before quote.deadline.
+// On Stellar, quote.deposit_memo is set and the deposit must include it.
+if (quote?.deposit_memo) console.log("Memo:", quote.deposit_memo);
+
 const { data: status } = await kit.swap.getStatus(quote!.quote_id);
-if (status?.status === SwapStatus.INCOMPLETE_DEPOSIT) {
-  // Not always final: more deposits may arrive before `deadline`; keep polling or use webhooks.
-  console.log(status.deposited_amount, status.min_amount_in);
+if (status && FinalSwapStatuses.includes(status.status)) {
+  // COMPLETED, REFUNDED, FAILED or EXPIRED (no deposit by the deadline)
 }
 
 const { data: analytics } = await kit.partner.getAnalytics({
   period: AnalyticsPeriod.DAYS_7,
 });
+```
+
+### Your commission
+
+```typescript
+const { data: me } = await kit.partner.getProfile();
+// me.partner_fee_bps, me.partner_fee_bps_max, me.fee_schedule (what users pay per route category)
+await kit.partner.updateCommission(10); // 10 bps, from 0 to me.partner_fee_bps_max
 ```
 
 ### Throw on error
@@ -94,7 +103,8 @@ Export **`SDK_VERSION`** reflects the running package version (also used for the
 
 | Export | Use |
 |--------|-----|
-| `SwapStatus` | Swap lifecycle (`SwapStatus.PENDING`, …); type `SwapStatusCode` |
+| `SwapStatus` | Swap lifecycle (`SwapStatus.PENDING`, …, `SwapStatus.EXPIRED`); type `SwapStatusCode` |
+| `FinalSwapStatuses` | `COMPLETED`, `REFUNDED`, `FAILED`, `EXPIRED`: stop polling (`EXPIRED` changes only if a late deposit arrives) |
 | `TransactionListStatus` | `GET /v1/partner/transactions?status=`; type `TransactionListStatusCode` |
 | `AnalyticsPeriod` | Analytics `period` (`AnalyticsPeriod.DAYS_7`, …); type `AnalyticsPeriodCode` |
 | `WebhookEventType` | Webhook `event_type`; type `WebhookEventTypeCode` |
@@ -122,16 +132,17 @@ const { data } = await client.GET("/v1/assets");
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/v1/assets` | List supported stablecoin assets |
-| `POST` | `/v1/swap/estimate` | Swap estimate (dry quote) |
-| `POST` | `/v1/swap/quote` | Binding quote with deposit address |
+| `GET` | `/v1/assets` | List supported assets |
+| `POST` | `/v1/swap/estimate` | Swap preview (no deposit address) |
+| `POST` | `/v1/swap/quote` | Swap with deposit address |
 | `GET` | `/v1/swap/status/{quoteId}` | Swap status and transitions |
 | `POST` | `/v1/partner/rotate-key` | Rotate API key |
-| `GET` | `/v1/partner/me` | Partner profile |
+| `GET` | `/v1/partner/me` | Your profile: commission, fees, webhook URL, rate limits |
+| `PATCH` | `/v1/partner/me` | Set your commission (`kit.partner.updateCommission`) |
 | `GET` | `/v1/partner/transactions` | Paginated transactions |
 | `GET` | `/v1/partner/analytics` | Aggregated analytics |
 
-`GET /v1/partner/me` includes **`affiliate_recipient`**. If it is unset, **estimate** and **quote** may fail until it is configured in the **partner dashboard** (or via L2Pass support).
+Request bodies accept only documented fields: an unknown field (for example `slippageTolerance`) returns `400 INVALID_REQUEST`.
 
 ## `verifyWebhookSignature(payload, signature, secret, options?)`
 
@@ -159,6 +170,8 @@ app.post("/webhooks", express.raw({ type: "application/json" }), (req, res) => {
 
 Use the **raw** request body (e.g. `express.raw()`), not re-serialized JSON.
 
+Webhooks are delivered at least once and can arrive out of order: deduplicate by `event_id` (also in the `X-Webhook-Event-ID` header) and reply with 2xx within 5 seconds. Failed deliveries are retried after 10 s, 30 s, 2 min, 10 min and 30 min. L2Pass sets up your webhook URL on request and sends you the secret.
+
 ## `SwapKitError` and error codes
 
 Typed API errors (including with `throwOnError: true`). See **`ErrorCodes`**.
@@ -166,9 +179,10 @@ Typed API errors (including with `throwOnError: true`). See **`ErrorCodes`**.
 | Code | HTTP | Description |
 |------|------|-------------|
 | `INVALID_ASSET` | 400 | Unknown asset id |
-| `INVALID_AMOUNT` | 400 | Invalid amount |
+| `INVALID_AMOUNT` | 400 | Invalid amount, or `decimals` does not match the origin asset |
 | `INVALID_SLIPPAGE` | 400 | Slippage out of range |
-| `INVALID_RECIPIENT` | 400 | Invalid recipient |
+| `INVALID_DEADLINE` | 400 | `deadline` not RFC3339 or not 1 to 24 hours ahead |
+| `INVALID_RECIPIENT` | 400 | Missing recipient (a malformed address returns `UPSTREAM_VALIDATION`) |
 | `MISSING_REFUND_ADDRESS` | 400 | Refund address required |
 | `INVALID_QUOTE_ID` | 400 | Bad quote UUID |
 | `QUOTE_NOT_FOUND` | 404 | Quote not found |
@@ -176,8 +190,8 @@ Typed API errors (including with `throwOnError: true`). See **`ErrorCodes`**.
 | `UPSTREAM_ERROR` | 502 | Upstream provider error |
 | `UNAUTHORIZED` | 401 | Bad or missing API key |
 | `RATE_LIMITED` | 429 | Rate limited |
-| `INVALID_REQUEST` | 400 | Bad JSON or parameters |
-| `INTERNAL` | 500 | Server error (message may include configuration hints) |
+| `INVALID_REQUEST` | 400 | Bad JSON, unknown field in the body, or bad parameters |
+| `INTERNAL` | 500 | Server error |
 
 ## Types
 
@@ -190,7 +204,8 @@ import type {
   SwapEstimateResponse,
   SwapQuoteResponse,
   SwapStatusResponse,
-  Partner,
+  PartnerProfile, // was `Partner` (still exported, deprecated)
+  FeeCategory,
   paths,
   components,
 } from "@l2pass/swapkit-sdk";

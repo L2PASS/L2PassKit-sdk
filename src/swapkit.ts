@@ -50,7 +50,7 @@ export class SwapKit {
   ) {}
 
   /**
-   * Supported stablecoin assets for swaps.
+   * Supported assets (stablecoins, native coins and tokens) for swaps.
    */
   readonly assets = {
     /**
@@ -65,7 +65,7 @@ export class SwapKit {
    */
   readonly swap = {
     /**
-     * Dry-run estimate (no deposit address).
+     * Preview of a swap: output, fees and rate. No deposit address; its `quote_id` cannot be tracked.
      */
     estimate: (body: SwapRequest, options?: SwapKitRequestOptions) =>
       applyThrow(
@@ -74,7 +74,8 @@ export class SwapKit {
       ),
 
     /**
-     * Create a binding quote with deposit address.
+     * Create a swap and get its deposit address. Send exactly `amount_in` to `deposit_address`
+     * (with `deposit_memo` when set, e.g. Stellar) before `deadline`.
      */
     quote: (body: SwapRequest, options?: SwapKitRequestOptions) =>
       applyThrow(
@@ -100,10 +101,23 @@ export class SwapKit {
    */
   readonly partner = {
     /**
-     * Authenticated partner profile and fee settings.
+     * Your profile: commission and its maximum, fees per route category, webhook URL, rate limits.
      */
     getProfile: (options?: SwapKitRequestOptions) =>
       applyThrow(this.raw.GET("/v1/partner/me", signalInit(options)), this.throwOnError),
+
+    /**
+     * Set your commission in basis points (0 to `partner_fee_bps_max` from {@link getProfile}).
+     * Applies to quotes created afterwards. Returns the updated profile.
+     */
+    updateCommission: (partnerFeeBps: number, options?: SwapKitRequestOptions) =>
+      applyThrow(
+        this.raw.PATCH("/v1/partner/me", {
+          body: { partner_fee_bps: partnerFeeBps },
+          ...signalInit(options),
+        }),
+        this.throwOnError
+      ),
 
     /**
      * Rotate the API key. The previous key stops working immediately; store the new key securely.

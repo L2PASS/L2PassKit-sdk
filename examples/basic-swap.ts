@@ -5,7 +5,7 @@
  * Requires: L2PASS_API_KEY environment variable
  * Optional: L2PASS_BASE_URL (default https://api.l2pass.com — use http://127.0.0.1:18080 for local Docker)
  */
-import { createSwapKit, SwapStatus } from "../src";
+import { createSwapKit, FinalSwapStatuses, SwapStatus } from "../src";
 
 async function main() {
   const kit = createSwapKit({
@@ -18,12 +18,7 @@ async function main() {
     console.error("Failed to load partner profile:", meErr);
     return;
   }
-  if (me && "affiliate_recipient" in me && (me.affiliate_recipient === null || me.affiliate_recipient === "")) {
-    console.error(
-      "affiliate_recipient is null: run DB migration 000011 or PATCH /admin/v1/partners/{id} after redeploying a current API image.",
-    );
-    return;
-  }
+  console.log(`Your commission: ${me!.partner_fee_bps} bps (max ${me!.partner_fee_bps_max})`);
 
   // 1. List available assets
   const { data: assets, error: assetsErr } = await kit.assets.list();
@@ -45,17 +40,17 @@ async function main() {
   const { data: estimate, error: estimateErr } = await kit.swap.estimate({
     origin_asset: originAsset.id,
     dest_asset: destAsset.id,
-    amount: "100000000", // 100 USDC (6 decimals)
-    decimals: 6,
-    slippage_bps: 25,
+    amount: "100000000", // 100 USDC (6 decimals), integer string in smallest units
+    decimals: 6, // optional check: must match the origin asset
     recipient: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18",
+    // slippage_bps defaults to 5
   });
   if (estimateErr) {
     console.error("Estimate failed:", estimateErr);
     return;
   }
-  console.log(`Estimated output: ${estimate!.amount_out}`);
-  console.log(`Fees: ${estimate!.fees.total_fee} (${estimate!.fees.platform_fee_bps + estimate!.fees.partner_fee_bps} bps)`);
+  console.log(`Estimated output after fees: ${estimate!.amount_out}`);
+  console.log(`User pays ${estimate!.fees.total_fee_bps} bps in total (rate ${estimate!.exchange_rate})`);
 
   // 3. Create a live quote (gets deposit address)
   // Optional deadline: RFC3339 between 1h and 24h from server time; omit for API default (1h).
@@ -64,8 +59,6 @@ async function main() {
     origin_asset: originAsset.id,
     dest_asset: destAsset.id,
     amount: "100000000",
-    decimals: 6,
-    slippage_bps: 25,
     recipient: "0x742d35cc6634c0532925a3b844bc9e7595f2bd18",
     refund_to: "0x9642438c800E4616B977cF52AA1310725754c807",
     deadline: customDeadline,
@@ -74,10 +67,10 @@ async function main() {
     console.error("Quote failed:", quoteErr);
     return;
   }
-  console.log(`Deposit to: ${quote!.deposit_address}`);
+  // Swaps are exact-input: the user sends exactly amount_in before the deadline.
+  console.log(`Send exactly ${quote!.amount_in} to ${quote!.deposit_address}`);
+  if (quote!.deposit_memo) console.log(`With memo: ${quote!.deposit_memo}`); // Stellar
   console.log(`Deadline: ${quote!.deadline}`);
-  console.log(`Minimum accepted input: ${quote!.min_amount_in}`);
-  console.log(`Inactive after: ${quote!.time_when_inactive}`);
 
   // 4. Check swap status
   const { data: status, error: statusErr } = await kit.swap.getStatus(quote!.quote_id);
@@ -87,11 +80,13 @@ async function main() {
   }
   console.log(`Status: ${status!.status}`);
   console.log(`Transitions: ${status!.transitions.length}`);
-  // INCOMPLETE_DEPOSIT may still resolve if more funds arrive before the quote deadline.
+  // INCOMPLETE_DEPOSIT: less than amount_in arrived; the rest can still come before the deadline,
+  // otherwise the deposit is refunded (REFUNDED).
   if (status!.status === SwapStatus.INCOMPLETE_DEPOSIT) {
-    console.log(`Deposited: ${status!.deposited_amount}`);
-    console.log(`Minimum needed: ${status!.min_amount_in}`);
-    console.log(`Reason: ${status!.refund_reason}`);
+    console.log(`Deposited so far: ${status!.deposited_amount} of ${status!.amount_in}`);
+  }
+  if (FinalSwapStatuses.includes(status!.status)) {
+    console.log("Final status, stop polling");
   }
 }
 
